@@ -2,6 +2,10 @@
   "version": "1.0.0",
   "name": "libplist",
   "description": "WebAssembly build of libplist with Node.js API",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dnicolson/node-libplist.git"
+  },
   "libplistVersion": "2.7.0",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
