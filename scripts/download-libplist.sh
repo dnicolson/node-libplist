@@ -29,18 +29,20 @@ fi
 
 # Download and extract new release
 DOWNLOAD_URL="https://github.com/libimobiledevice/libplist/releases/download/${VERSION}/libplist-${VERSION}.tar.bz2"
+ARCHIVE="libplist-${VERSION}.tar.bz2"
 echo "Downloading from: $DOWNLOAD_URL"
 
-if ! wget -q "$DOWNLOAD_URL"; then
+if ! curl --fail --location --silent --show-error --retry 3 --retry-delay 2 --output "$ARCHIVE" "$DOWNLOAD_URL"; then
     echo "Error: Failed to download libplist ${VERSION}"
     echo "Please verify the version exists at: https://github.com/libimobiledevice/libplist/releases"
     exit 1
 fi
 
 echo "Extracting archive..."
-tar xf "libplist-${VERSION}.tar.bz2"
-mv "libplist-${VERSION}" libplist
-rm "libplist-${VERSION}.tar.bz2"
+rm -rf libplist
+mkdir -p libplist
+tar xjf "$ARCHIVE" --strip-components=1 -C libplist
+rm "$ARCHIVE"
 
 echo "Successfully downloaded and extracted libplist $VERSION"
 echo ""

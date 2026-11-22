@@ -51,7 +51,7 @@ jobs:
         if: steps.check_release.outputs.update_needed == 'true'
         run: |
           LIBPLIST_VERSION=${{ steps.check_release.outputs.libplist_version }}
-          ./scripts/download-libplist.sh $LIBPLIST_VERSION
+          ./scripts/download-libplist.sh "$LIBPLIST_VERSION"
 
       - name: Update package versions
         if: steps.check_release.outputs.update_needed == 'true'
