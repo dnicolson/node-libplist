@@ -13,7 +13,7 @@ cd libplist
 # Configure and build with WASI
 if [ ! -f "configure" ]; then
     echo "Running autogen.sh..."
-    ./autogen.sh
+    NOCONFIGURE=1 ./autogen.sh
 fi
 
 # Set WASI environment
@@ -21,13 +21,13 @@ export CC="$WASI_SDK_PATH/bin/clang"
 export CXX="$WASI_SDK_PATH/bin/clang++"
 export AR="$WASI_SDK_PATH/bin/ar"
 export RANLIB="$WASI_SDK_PATH/bin/ranlib"
-export CFLAGS="--target=wasm32-wasi -O3"
-export LDFLAGS="--target=wasm32-wasi"
+export CFLAGS="--target=wasm32-wasip1 -O3"
+export LDFLAGS="--target=wasm32-wasip1"
 
 # Configure with WASI
 echo "Configuring libplist for WASI..."
 ./configure \
-    --host=wasm32-wasi \
+    --host=wasm32-wasip1 \
     --disable-shared \
     --enable-static \
     --without-cython
@@ -46,27 +46,40 @@ mkdir -p dist
 # Create WASM module with WASI
 echo "Creating WASM module..."
 "$WASI_SDK_PATH/bin/clang" \
-    --target=wasm32-wasi \
+    --target=wasm32-wasip1 \
     -O3 \
     -flto \
     -Wl,--no-entry \
     -Wl,--export-dynamic \
     -Wl,--allow-undefined \
-    -Wl,--export=plist_parse_to_json \
-    -Wl,--export=plist_json_to_xml \
-    -Wl,--export=plist_json_to_bin \
-    -Wl,--export=plist_bin_to_xml \
-    -Wl,--export=plist_xml_to_bin \
-    -Wl,--export=plist_is_valid \
+    -Wl,--export=plist_free \
+    -Wl,--export=plist_from_xml \
+    -Wl,--export=plist_from_bin \
+    -Wl,--export=plist_to_xml \
+    -Wl,--export=plist_to_bin \
+    -Wl,--export=plist_get_node_type \
+    -Wl,--export=plist_int_val_is_negative \
+    -Wl,--export=plist_bool_val_is_true \
+    -Wl,--export=plist_new_null \
+    -Wl,--export=plist_new_bool \
+    -Wl,--export=plist_new_int \
+    -Wl,--export=plist_new_uint \
+    -Wl,--export=plist_new_real \
+    -Wl,--export=plist_new_data \
+    -Wl,--export=plist_new_uid \
+    -Wl,--export=plist_new_array \
+    -Wl,--export=plist_new_dict \
+    -Wl,--export=plist_array_append_item \
+    -Wl,--export=plist_dict_set_item \
+    -Wl,--export=plist_get_parent \
     -Wl,--export=malloc \
     -Wl,--export=free \
-    -I./libplist/include \
-    -I./libplist/src \
+    -I"./libplist/include" \
+    -I"./libplist/src" \
+    -I"./libplist/libcnary/include" \
     src/plist_wrapper.c \
     libplist/src/.libs/libplist-2.0.a \
     libplist/libcnary/.libs/libcnary.a \
     -o dist/libplist.wasm
-
-rm -rf /tmp/wasi-sdk
 
 echo "WASM build complete! Pure WASM module created at dist/libplist.wasm"

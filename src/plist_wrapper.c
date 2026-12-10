@@ -1,148 +1,91 @@
 #include <stdlib.h>
 #include <string.h>
-#include <plist/plist.h>
+#include "plist.h"
+#include "node.h"
 
-__attribute__((export_name("plist_is_valid")))
-int plist_is_valid(const char* data, uint32_t length) {
-    if (!data || length == 0) {
-        return 0;
+__attribute__((export_name("plist_parse_node")))
+plist_t plist_parse_node(const char *data, uint32_t length, plist_format_t *format)
+{
+    plist_t node = NULL;
+    if (plist_from_memory(data, length, &node, format) != PLIST_ERR_SUCCESS ||
+        (*format != PLIST_FORMAT_XML && *format != PLIST_FORMAT_BINARY &&
+         !PLIST_IS_DICT(node) && !PLIST_IS_ARRAY(node))) {
+        plist_free(node);
+        return NULL;
     }
-    
-    plist_t plist = NULL;
-    plist_format_t format = PLIST_FORMAT_NONE;
-    plist_err_t err = plist_from_memory(data, length, &plist, &format);
-    
-    if (err != PLIST_ERR_SUCCESS || !plist) {
-        return 0;
-    }
-    
-    plist_free(plist);
-    return 1;
+    return node;
 }
 
-__attribute__((export_name("plist_parse_to_json")))
-char* plist_parse_to_json(const char* data, uint32_t length, uint32_t* out_length) {
-    if (!data || !out_length || length == 0) {
-        return NULL;
-    }
-    
-    plist_t plist = NULL;
-    plist_format_t format = PLIST_FORMAT_NONE;
-    
-    plist_err_t err = plist_from_memory(data, length, &plist, &format);
-    
-    if (err != PLIST_ERR_SUCCESS || !plist) {
-        return NULL;
-    }
-    
-    char* json_data = NULL;
-    err = plist_to_json(plist, &json_data, out_length, 0);
-    
-    plist_free(plist);
-    
-    if (err != PLIST_ERR_SUCCESS || !json_data) {
-        return NULL;
-    }
-    
-    return json_data;
+__attribute__((export_name("plist_first_child")))
+plist_t plist_first_child(plist_t node)
+{
+    return node_first_child((node_t)node);
 }
 
-__attribute__((export_name("plist_json_to_xml")))
-char* plist_json_to_xml(const char* json_data, uint32_t json_length, uint32_t* out_length) {
-    if (!json_data || !out_length || json_length == 0) {
-        return NULL;
-    }
-    
-    plist_t plist = NULL;
-    plist_err_t err = plist_from_json(json_data, json_length, &plist);
-    
-    if (err != PLIST_ERR_SUCCESS || !plist) {
-        return NULL;
-    }
-    
-    char* xml_data = NULL;
-    err = plist_to_xml(plist, &xml_data, out_length);
-    
-    plist_free(plist);
-    
-    if (err != PLIST_ERR_SUCCESS || !xml_data) {
-        return NULL;
-    }
-    
-    return xml_data;
+__attribute__((export_name("plist_next_child")))
+plist_t plist_next_child(plist_t node)
+{
+    return node_next_sibling((node_t)node);
 }
 
-__attribute__((export_name("plist_json_to_bin")))
-char* plist_json_to_bin(const char* json_data, uint32_t json_length, uint32_t* out_length) {
-    if (!json_data || !out_length || json_length == 0) {
-        return NULL;
-    }
-    
-    plist_t plist = NULL;
-    plist_err_t err = plist_from_json(json_data, json_length, &plist);
-    
-    if (err != PLIST_ERR_SUCCESS || !plist) {
-        return NULL;
-    }
-    
-    char* bin_data = NULL;
-    err = plist_to_bin(plist, &bin_data, out_length);
-    
-    plist_free(plist);
-    
-    if (err != PLIST_ERR_SUCCESS || !bin_data) {
-        return NULL;
-    }
-    
-    return bin_data;
+__attribute__((export_name("plist_bytes")))
+const char *plist_bytes(plist_t node, uint64_t *length)
+{
+    plist_data_t data = plist_get_data(node);
+    *length = data->length;
+    return data->type == PLIST_DATA ? (const char *)data->buff : data->strval;
 }
 
-__attribute__((export_name("plist_bin_to_xml")))
-char* plist_bin_to_xml(const char* bin_data, uint32_t bin_length, uint32_t* out_length) {
-    if (!bin_data || !out_length || bin_length == 0) {
+__attribute__((export_name("plist_string_from_bytes")))
+plist_t plist_string_from_bytes(const char *bytes, uint32_t length)
+{
+    if (length == UINT32_MAX) {
         return NULL;
     }
-    
-    plist_t plist = NULL;
-    plist_from_bin(bin_data, bin_length, &plist);
-    
-    if (!plist) {
+    plist_data_t data = plist_new_plist_data();
+    if (!data) {
         return NULL;
     }
-    
-    char* xml_data = NULL;
-    plist_to_xml(plist, &xml_data, out_length);
-    
-    plist_free(plist);
-    
-    if (!xml_data) {
+    data->type = PLIST_STRING;
+    data->strval = malloc((size_t)length + 1);
+    if (!data->strval) {
+        plist_free_data(data);
         return NULL;
     }
-    
-    return xml_data;
+    memcpy(data->strval, bytes, length);
+    data->strval[length] = '\0';
+    data->length = length;
+    plist_t node = plist_new_node(data);
+    if (!node) {
+        plist_free_data(data);
+    }
+    return node;
 }
 
-__attribute__((export_name("plist_xml_to_bin")))
-char* plist_xml_to_bin(const char* xml_data, uint32_t xml_length, uint32_t* out_length) {
-    if (!xml_data || !out_length || xml_length == 0) {
-        return NULL;
+__attribute__((export_name("plist_integer")))
+uint64_t plist_integer(plist_t node)
+{
+    return plist_get_data(node)->intval;
+}
+
+__attribute__((export_name("plist_real")))
+double plist_real(plist_t node)
+{
+    return plist_get_data(node)->realval;
+}
+
+__attribute__((export_name("plist_date_from_unix")))
+plist_t plist_date_from_unix(double seconds)
+{
+    plist_t node = plist_new_unix_date(0);
+    if (node) {
+        plist_get_data(node)->realval += seconds;
     }
-    
-    plist_t plist = NULL;
-    plist_from_xml(xml_data, xml_length, &plist);
-    
-    if (!plist) {
-        return NULL;
-    }
-    
-    char* bin_data = NULL;
-    plist_to_bin(plist, &bin_data, out_length);
-    
-    plist_free(plist);
-    
-    if (!bin_data) {
-        return NULL;
-    }
-    
-    return bin_data;
+    return node;
+}
+
+__attribute__((export_name("plist_date_to_unix")))
+double plist_date_to_unix(plist_t node)
+{
+    return plist_get_data(node)->realval + 978307200.0;
 }

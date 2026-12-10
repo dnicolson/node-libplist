@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import type { PlistObject } from './index';
 import { parse, parseFile, toXml, toBinary, xmlToBinary, binaryToXml } from './index';
 
 describe('libplist-wasm', () => {
@@ -338,5 +339,42 @@ describe('libplist-wasm', () => {
       
       expect(resultParsed).toEqual(originalParsed);
     });
+  });
+});
+
+describe('typed plist values', () => {
+  it('round-trips reals, wide integers, dates, and UIDs through XML and binary', async () => {
+    const value: PlistObject = {
+      reals: [NaN, Infinity, -Infinity],
+      integer: 18446744073709551615n,
+      date: new Date('0000-12-30T00:00:00.000Z'),
+      uid: { 'CF$UID': 4294967295 },
+      ordinary: [{ 'CF$UID': true }, { 'CF$UID': 'value' }, { 'CF$UID': 1, extra: true }],
+    };
+    const expected = { ...value, uid: { UID: 4294967295 } };
+
+    expect(await parse(await toBinary(value))).toEqual(expected);
+    expect(await parse(Buffer.from(await toXml(value)))).toEqual(expected);
+  });
+
+  it('keeps UID-shaped dictionaries outside the binary UID range', async () => {
+    const value = { 'CF$UID': 4294967296 };
+    expect(await parse(await toBinary(value))).toEqual(value);
+  });
+
+  it('keeps embedded NUL bytes in binary string output', async () => {
+    const binary = await toBinary({ value: 'a\0b' });
+    expect(binary.includes(Buffer.from([0x61, 0x00, 0x62]))).toBe(true);
+  });
+
+  it('writes only the visible bytes of ArrayBuffer views', async () => {
+    const buffer = new Uint8Array([9, 0, 1, 2, 3, 9]).buffer;
+    for (const value of [
+      buffer.slice(1, 5),
+      new Uint8Array(buffer, 1, 4),
+      new DataView(buffer, 1, 4),
+    ]) {
+          expect(await parse(await toBinary(value))).toEqual(Buffer.from([0, 1, 2, 3]));
+    }
   });
 });
