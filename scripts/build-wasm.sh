@@ -21,7 +21,7 @@ export CC="$WASI_SDK_PATH/bin/clang"
 export CXX="$WASI_SDK_PATH/bin/clang++"
 export AR="$WASI_SDK_PATH/bin/ar"
 export RANLIB="$WASI_SDK_PATH/bin/ranlib"
-export CFLAGS="--target=wasm32-wasip1 -O3"
+export CFLAGS="--target=wasm32-wasip1 -O3 -flto -msimd128"
 export LDFLAGS="--target=wasm32-wasip1"
 
 # Configure with WASI
@@ -49,6 +49,7 @@ echo "Creating WASM module..."
     --target=wasm32-wasip1 \
     -O3 \
     -flto \
+    -msimd128 \
     -Wl,--no-entry \
     -Wl,--export-dynamic \
     -Wl,--allow-undefined \
@@ -57,26 +58,25 @@ echo "Creating WASM module..."
     -Wl,--export=plist_from_bin \
     -Wl,--export=plist_to_xml \
     -Wl,--export=plist_to_bin \
-    -Wl,--export=plist_get_node_type \
-    -Wl,--export=plist_int_val_is_negative \
-    -Wl,--export=plist_bool_val_is_true \
     -Wl,--export=plist_new_null \
     -Wl,--export=plist_new_bool \
     -Wl,--export=plist_new_int \
     -Wl,--export=plist_new_uint \
     -Wl,--export=plist_new_real \
-    -Wl,--export=plist_new_data \
     -Wl,--export=plist_new_uid \
     -Wl,--export=plist_new_array \
     -Wl,--export=plist_new_dict \
     -Wl,--export=plist_array_append_item \
     -Wl,--export=plist_dict_set_item \
     -Wl,--export=plist_get_parent \
+    -Wl,--wrap=base64encode \
+    -Wl,--wrap=base64decode \
     -Wl,--export=malloc \
     -Wl,--export=free \
     -I"./libplist/include" \
     -I"./libplist/src" \
     -I"./libplist/libcnary/include" \
+    src/base64.c \
     src/plist_wrapper.c \
     libplist/src/.libs/libplist-2.0.a \
     libplist/libcnary/.libs/libcnary.a \

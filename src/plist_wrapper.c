@@ -1,3 +1,4 @@
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include "plist.h"
@@ -16,24 +17,21 @@ plist_t plist_parse_node(const char *data, uint32_t length, plist_format_t *form
     return node;
 }
 
-__attribute__((export_name("plist_first_child")))
-plist_t plist_first_child(plist_t node)
+__attribute__((export_name("plist_tree_layout")))
+const uint32_t *plist_tree_layout(void)
 {
-    return node_first_child((node_t)node);
-}
-
-__attribute__((export_name("plist_next_child")))
-plist_t plist_next_child(plist_t node)
-{
-    return node_next_sibling((node_t)node);
-}
-
-__attribute__((export_name("plist_bytes")))
-const char *plist_bytes(plist_t node, uint64_t *length)
-{
-    plist_data_t data = plist_get_data(node);
-    *length = data->length;
-    return data->type == PLIST_DATA ? (const char *)data->buff : data->strval;
+    /* Keep this order in sync with the layout reader in index.ts. */
+    static const uint32_t offsets[] = {
+        offsetof(struct node, data),
+        offsetof(struct node, next),
+        offsetof(struct node, children),
+        offsetof(struct node_list, begin),
+        offsetof(struct node, count),
+        offsetof(struct plist_data_s, intval),
+        offsetof(struct plist_data_s, length),
+        offsetof(struct plist_data_s, type),
+    };
+    return offsets;
 }
 
 __attribute__((export_name("plist_string_from_bytes")))
@@ -62,16 +60,22 @@ plist_t plist_string_from_bytes(const char *bytes, uint32_t length)
     return node;
 }
 
-__attribute__((export_name("plist_integer")))
-uint64_t plist_integer(plist_t node)
+__attribute__((export_name("plist_new_data_buffer")))
+plist_t plist_new_data_buffer(uint32_t length, uint8_t **bytes)
 {
-    return plist_get_data(node)->intval;
-}
+    plist_t node = plist_new_data(NULL, length);
+    if (!node) {
+        return NULL;
+    }
 
-__attribute__((export_name("plist_real")))
-double plist_real(plist_t node)
-{
-    return plist_get_data(node)->realval;
+    uint8_t *buffer = length ? malloc(length) : NULL;
+    if (length && !buffer) {
+        plist_free(node);
+        return NULL;
+    }
+    plist_get_data(node)->buff = buffer;
+    *bytes = buffer;
+    return node;
 }
 
 __attribute__((export_name("plist_date_from_unix")))
@@ -84,8 +88,3 @@ plist_t plist_date_from_unix(double seconds)
     return node;
 }
 
-__attribute__((export_name("plist_date_to_unix")))
-double plist_date_to_unix(plist_t node)
-{
-    return plist_get_data(node)->realval + 978307200.0;
-}

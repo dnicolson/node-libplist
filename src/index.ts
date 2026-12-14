@@ -2,6 +2,10 @@ import { WASI } from 'wasi';
 import { readFile } from 'fs/promises';
 import { join } from 'path';
 import { types } from 'util';
+import { tryParseBinary } from './binary';
+import { addon, tryParseNative } from './native';
+import { writeBinary } from './write-binary';
+import { writeXml } from './write-xml';
 
 export type PlistPrimitive = string | number | bigint | boolean | null;
 export type PlistValue = PlistPrimitive | Date | ArrayBuffer | ArrayBufferView | PlistObject | PlistArray;
@@ -22,22 +26,14 @@ type Wasm = {
   plist_from_bin(bytes: number, length: number, node: number): number;
   plist_to_xml(node: number, output: number, length: number): number;
   plist_to_bin(node: number, output: number, length: number): number;
-  plist_get_node_type(node: number): NodeType;
-  plist_first_child(node: number): number;
-  plist_next_child(node: number): number;
-  plist_bytes(node: number, length: number): number;
-  plist_integer(node: number): bigint;
-  plist_int_val_is_negative(node: number): number;
-  plist_bool_val_is_true(node: number): number;
-  plist_real(node: number): number;
-  plist_date_to_unix(node: number): number;
+  plist_tree_layout(): number;
   plist_new_null(): number;
   plist_new_bool(value: number): number;
   plist_new_int(value: bigint): number;
   plist_new_uint(value: bigint): number;
   plist_new_real(value: number): number;
   plist_string_from_bytes(value: number, length: number): number;
-  plist_new_data(value: number, length: bigint): number;
+  plist_new_data_buffer(length: number, bytes: number): number;
   plist_new_uid(value: bigint): number;
   plist_date_from_unix(seconds: number): number;
   plist_new_array(): number;
@@ -47,10 +43,24 @@ type Wasm = {
   plist_get_parent(node: number): number;
 };
 
+type TreeLayout = {
+  data: number;
+  next: number;
+  children: number;
+  begin: number;
+  count: number;
+  value: number;
+  length: number;
+  type: number;
+};
+
 const XML_FORMAT = 1;
+const PLIST_EPOCH_SECONDS = 978307200;
 const MIN_INT = -(1n << 63n);
 const MAX_UINT = (1n << 64n) - 1n;
 const MAX_UID = (1n << 32n) - 1n;
+const MAX_WASM_LENGTH = 0xffffffff;
+const STRING_SCRATCH_SIZE = 512;
 
 function jsInteger(value: bigint): number | bigint {
   const number = Number(value);
@@ -68,6 +78,8 @@ function uidValue(value: PlistValue): bigint | undefined {
 class LibPlistWASI {
   private initialization?: Promise<void>;
   private wasm!: Wasm;
+  private layout!: TreeLayout;
+  private memoryBytes?: Buffer;
 
   init(): Promise<void> {
     this.initialization ??= this.load().catch((error) => {
@@ -83,6 +95,18 @@ class LibPlistWASI {
     const { instance } = await WebAssembly.instantiate(wasmBuffer, { ...wasi.getImportObject() });
     wasi.start(instance);
     this.wasm = instance.exports as unknown as Wasm;
+    const offsets = this.wasm.plist_tree_layout();
+    const view = this.view();
+    this.layout = {
+      data: view.getUint32(offsets, true),
+      next: view.getUint32(offsets + 4, true),
+      children: view.getUint32(offsets + 8, true),
+      begin: view.getUint32(offsets + 12, true),
+      count: view.getUint32(offsets + 16, true),
+      value: view.getUint32(offsets + 20, true),
+      length: view.getUint32(offsets + 24, true),
+      type: view.getUint32(offsets + 28, true),
+    };
   }
 
   private withAllocation<T>(size: number, use: (pointer: number) => T): T {
@@ -106,70 +130,94 @@ class LibPlistWASI {
     return new DataView(this.wasm.memory.buffer);
   }
 
-  private copyBytes(pointer: number, length: number): Buffer {
-    return Buffer.from(new Uint8Array(this.wasm.memory.buffer, pointer, length));
+  private bytes(): Buffer {
+    const memory = this.wasm.memory.buffer;
+    if (this.memoryBytes?.buffer !== memory) this.memoryBytes = Buffer.from(memory);
+    return this.memoryBytes;
   }
 
-  private nodeBytes(node: number, scratch: number): Buffer {
-    const pointer = this.wasm.plist_bytes(node, scratch);
-    return this.copyBytes(pointer, Number(this.view().getBigUint64(scratch, true)));
+  private withText<T>(text: string, scratch: number, use: (pointer: number, length: number) => T): T {
+    if (text.length * 3 >= STRING_SCRATCH_SIZE) {
+      return this.withBytes(Buffer.from(text + '\0'), (pointer, length) => use(pointer, length - 1));
+    }
+    const bytes = this.bytes();
+    const length = bytes.write(text, scratch, STRING_SCRATCH_SIZE - 1, 'utf8');
+    bytes[scratch + length] = 0;
+    return use(scratch, length);
   }
 
-  private readNode(node: number, scratch: number, xml: boolean): PlistValue {
-    const wasm = this.wasm;
-    switch (wasm.plist_get_node_type(node)) {
+  private readString(data: number, view: DataView, bytes: Buffer): string {
+    const start = view.getUint32(data + this.layout.value, true);
+    return bytes.toString('utf8', start, start + view.getUint32(data + this.layout.length, true));
+  }
+
+  private readNode(node: number, view: DataView, bytes: Buffer, xml: boolean): PlistValue {
+    const { data: dataOffset, next, children, begin, count, value: valueOffset, length, type } = this.layout;
+    const data = view.getUint32(node + dataOffset, true);
+    const payload = data + valueOffset;
+    switch (view.getUint32(data + type, true)) {
       case NodeType.Boolean:
-        return Boolean(wasm.plist_bool_val_is_true(node));
+        return view.getUint8(payload) === 1;
       case NodeType.Integer: {
-        const value = wasm.plist_integer(node);
-        return jsInteger(wasm.plist_int_val_is_negative(node) ? value : BigInt.asUintN(64, value));
+        // libplist uses a length of 16 for integers with an unsigned high bit.
+        const unsigned = view.getUint32(data + length, true) === 16;
+        const high = unsigned ? view.getUint32(payload + 4, true) : view.getInt32(payload + 4, true);
+        const number = high * 0x100000000 + view.getUint32(payload, true);
+        if (Number.isSafeInteger(number)) return number;
+        return unsigned ? view.getBigUint64(payload, true) : view.getBigInt64(payload, true);
       }
       case NodeType.Real:
-        return wasm.plist_real(node);
+        return view.getFloat64(payload, true);
       case NodeType.String:
       case NodeType.Key:
-        return this.nodeBytes(node, scratch).toString('utf8');
-      case NodeType.Data:
-        return this.nodeBytes(node, scratch);
+        return this.readString(data, view, bytes);
+      case NodeType.Data: {
+        const start = view.getUint32(payload, true);
+        return Buffer.from(bytes.subarray(start, start + view.getUint32(data + length, true)));
+      }
       case NodeType.Date:
-        return new Date(Math.round(wasm.plist_date_to_unix(node) * 1000));
+        return new Date(Math.round((view.getFloat64(payload, true) + PLIST_EPOCH_SECONDS) * 1000));
       case NodeType.UID:
-        return { UID: jsInteger(BigInt.asUintN(64, wasm.plist_integer(node))) };
+        return { UID: jsInteger(view.getBigUint64(payload, true)) };
       case NodeType.Null:
         return null;
       case NodeType.Array: {
-        const values: PlistArray = [];
-        for (let child = wasm.plist_first_child(node); child; child = wasm.plist_next_child(child)) {
-          values.push(this.readNode(child, scratch, xml));
+        const list = view.getUint32(node + children, true);
+        const values: PlistArray = new Array(view.getUint32(node + count, true));
+        let index = 0;
+        for (let child = list ? view.getUint32(list + begin, true) : 0; child; child = view.getUint32(child + next, true)) {
+          values[index++] = this.readNode(child, view, bytes, xml);
         }
         return values;
       }
       case NodeType.Dictionary: {
-        const entries: [string, PlistValue][] = [];
-        let key = wasm.plist_first_child(node);
+        const list = view.getUint32(node + children, true);
+        const result: PlistObject = Object.create(null);
+        let key = list ? view.getUint32(list + begin, true) : 0;
         while (key) {
-          const value = wasm.plist_next_child(key);
+          const value = view.getUint32(key + next, true);
           if (!value) throw new Error('Invalid plist dictionary');
-          entries.push([this.nodeBytes(key, scratch).toString('utf8'), this.readNode(value, scratch, xml)]);
-          key = wasm.plist_next_child(value);
+          const name = this.readString(view.getUint32(key + dataOffset, true), view, bytes);
+          result[name] = this.readNode(value, view, bytes, xml);
+          key = view.getUint32(value + next, true);
         }
-        if (xml && entries.length === 1 && entries[0][0] === 'CF$UID') {
-          const uid = uidValue(entries[0][1]);
+        if (xml && view.getUint32(node + count, true) === 2 && result.CF$UID !== undefined) {
+          const uid = uidValue(result.CF$UID);
           if (uid !== undefined) return { UID: jsInteger(uid) };
         }
-        return Object.fromEntries(entries);
+        return Object.setPrototypeOf(result, Object.prototype);
       }
       default:
         throw new Error('Unsupported plist node type');
     }
   }
 
-  private newNode(value: PlistValue, ancestors: Set<object>): number {
+  private newNode(value: PlistValue, ancestors: Set<object>, scratch: number): number {
     const wasm = this.wasm;
     if (value === null) return wasm.plist_new_null();
     if (typeof value === 'boolean') return wasm.plist_new_bool(Number(value));
     if (typeof value === 'string') {
-      return this.withBytes(Buffer.from(value), (pointer, length) => wasm.plist_string_from_bytes(pointer, length));
+      return this.withText(value, scratch, (pointer, length) => wasm.plist_string_from_bytes(pointer, length));
     }
     if (typeof value === 'bigint' || (typeof value === 'number' && Number.isSafeInteger(value) && !Object.is(value, -0))) {
       const integer = BigInt(value);
@@ -186,7 +234,16 @@ class LibPlistWASI {
       const bytes = types.isArrayBuffer(value)
         ? new Uint8Array(value)
         : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-      return this.withBytes(bytes, (pointer, length) => wasm.plist_new_data(pointer, BigInt(length)));
+      if (bytes.byteLength > MAX_WASM_LENGTH) throw new RangeError('Plist data exceeds the Wasm address space');
+      const node = wasm.plist_new_data_buffer(bytes.byteLength, scratch);
+      if (!node) return 0;
+      try {
+        this.bytes().set(bytes, this.view().getUint32(scratch, true));
+        return node;
+      } catch (error) {
+        wasm.plist_free(node);
+        throw error;
+      }
     }
     if (typeof value !== 'object') throw new TypeError('Unsupported plist value');
     if (ancestors.has(value)) throw new TypeError('Cannot serialize a cyclic plist value');
@@ -208,13 +265,13 @@ class LibPlistWASI {
     ancestors.add(value);
     try {
       for (const [key, childValue] of entries) {
-        const child = this.newNode(childValue, ancestors);
+        const child = this.newNode(childValue, ancestors, scratch);
         if (!child) throw new Error('Failed to allocate plist node');
         try {
           if (array) {
             wasm.plist_array_append_item(node, child);
           } else {
-            this.withBytes(Buffer.from(key + '\0'), (pointer) => wasm.plist_dict_set_item(node, pointer, child));
+            this.withText(key, scratch, (pointer) => wasm.plist_dict_set_item(node, pointer, child));
           }
           if (wasm.plist_get_parent(child) !== node) throw new Error('Failed to attach plist node');
         } catch (error) {
@@ -231,29 +288,33 @@ class LibPlistWASI {
     }
   }
 
-  private write(node: number, xml: boolean): Buffer {
+  private write<T>(node: number, xml: boolean, output: number, readOutput: (bytes: Buffer) => T): T {
     const wasm = this.wasm;
-    return this.withAllocation(8, (output) => {
-      this.view().setBigUint64(output, 0n, true);
-      const error = xml ? wasm.plist_to_xml(node, output, output + 4) : wasm.plist_to_bin(node, output, output + 4);
-      const pointer = this.view().getUint32(output, true);
-      try {
-        if (error || !pointer) throw new Error(xml ? 'Failed to convert to XML' : 'Failed to convert to binary');
-        return this.copyBytes(pointer, this.view().getUint32(output + 4, true));
-      } finally {
-        if (pointer) wasm.free(pointer);
-      }
-    });
+    this.view().setUint32(output, 0, true);
+    const error = xml ? wasm.plist_to_xml(node, output, output + 4) : wasm.plist_to_bin(node, output, output + 4);
+    const view = this.view();
+    const pointer = view.getUint32(output, true);
+    try {
+      if (error || !pointer) throw new Error(xml ? 'Failed to convert to XML' : 'Failed to convert to binary');
+      return readOutput(Buffer.from(wasm.memory.buffer, pointer, view.getUint32(output + 4, true)));
+    } finally {
+      if (pointer) wasm.free(pointer);
+    }
   }
 
   async parse(buffer: Buffer): Promise<PlistValue> {
     await this.init();
+    const native = tryParseNative(buffer);
+    if (native !== undefined) return native;
+    const binary = tryParseBinary(buffer);
+    if (binary !== undefined) return binary;
     return this.withAllocation(8, (scratch) => {
       const node = this.withBytes(buffer, (pointer, length) => this.wasm.plist_parse_node(pointer, length, scratch));
       if (!node) throw new Error('Failed to parse plist');
       try {
-        const xml = this.view().getUint32(scratch, true) === XML_FORMAT;
-        return this.readNode(node, scratch, xml);
+        // The tree is read synchronously without calls that could grow Wasm memory.
+        const view = this.view();
+        return this.readNode(node, view, this.bytes(), view.getUint32(scratch, true) === XML_FORMAT);
       } finally {
         this.wasm.plist_free(node);
       }
@@ -264,28 +325,31 @@ class LibPlistWASI {
     return this.parse(await readFile(filePath));
   }
 
-  private async encode(value: PlistValue, xml: boolean): Promise<Buffer> {
-    await this.init();
-    const node = this.newNode(value, new Set());
-    if (!node) throw new Error('Failed to allocate plist node');
-    try {
-      return this.write(node, xml);
-    } finally {
-      this.wasm.plist_free(node);
-    }
+  private encode<T>(value: PlistValue, xml: boolean, readOutput: (bytes: Buffer) => T): T {
+    return this.withAllocation(STRING_SCRATCH_SIZE, (scratch) => {
+      const node = this.newNode(value, new Set(), scratch);
+      if (!node) throw new Error('Failed to allocate plist node');
+      try {
+        return this.write(node, xml, scratch, readOutput);
+      } finally {
+        this.wasm.plist_free(node);
+      }
+    });
   }
 
   async toXml(value: PlistValue): Promise<string> {
-    return (await this.encode(value, true)).toString('utf8');
-  }
-
-  toBinary(value: PlistValue): Promise<Buffer> {
-    return this.encode(value, false);
-  }
-
-  private async convert(input: Buffer, xml: boolean): Promise<Buffer> {
     await this.init();
-    return this.withAllocation(4, (output) => {
+    return writeXml(value, addon?.encodeWrappedBase64) ?? this.encode(value, true, (bytes) => bytes.toString('utf8'));
+  }
+
+  async toBinary(value: PlistValue): Promise<Buffer> {
+    await this.init();
+    return writeBinary(value) ?? this.encode(value, false, (bytes) => Buffer.from(bytes));
+  }
+
+  private async convert<T>(input: Buffer, xml: boolean, readOutput: (bytes: Buffer) => T): Promise<T> {
+    await this.init();
+    return this.withAllocation(8, (output) => {
       this.view().setUint32(output, 0, true);
       const error = this.withBytes(input, (pointer, length) => xml
         ? this.wasm.plist_from_bin(pointer, length, output)
@@ -295,19 +359,19 @@ class LibPlistWASI {
         if (error || !node) {
           throw new Error(xml ? 'Failed to convert binary to XML' : 'Failed to convert XML to binary');
         }
-        return this.write(node, xml);
+        return this.write(node, xml, output, readOutput);
       } finally {
         if (node) this.wasm.plist_free(node);
       }
     });
   }
 
-  async binaryToXml(input: Buffer): Promise<string> {
-    return (await this.convert(input, true)).toString('utf8');
+  binaryToXml(input: Buffer): Promise<string> {
+    return this.convert(input, true, (bytes) => bytes.toString('utf8'));
   }
 
   xmlToBinary(input: string | Buffer): Promise<Buffer> {
-    return this.convert(typeof input === 'string' ? Buffer.from(input) : input, false);
+    return this.convert(typeof input === 'string' ? Buffer.from(input) : input, false, (bytes) => Buffer.from(bytes));
   }
 }
 

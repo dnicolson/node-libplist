@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { tryParseBinary } from './binary';
 import type { PlistObject } from './index';
 import { parse, parseFile, toXml, toBinary, xmlToBinary, binaryToXml } from './index';
 
@@ -376,5 +377,102 @@ describe('typed plist values', () => {
     ]) {
           expect(await parse(await toBinary(value))).toEqual(Buffer.from([0, 1, 2, 3]));
     }
+  });
+
+  it('preserves dictionary prototypes, UTF-8 keys, empty containers, and signed integers', async () => {
+    const key = '🐙'.repeat(200);
+    const value = {
+      ['__proto__']: { own: true },
+      [key]: 'é'.repeat(255),
+      empty: [{}, [], Buffer.alloc(0)],
+      integers: [Number.MIN_SAFE_INTEGER, -9007199254740992n, -9223372036854775808n],
+    };
+
+    for (const bytes of [await toBinary(value), Buffer.from(await toXml(value))]) {
+      const parsed = await parse(bytes);
+      expect(parsed).toStrictEqual(value);
+      expect(Object.getPrototypeOf(parsed)).toBe(Object.prototype);
+    }
+  });
+
+  it('keeps parsed data and binary output valid after later writes grow Wasm memory', async () => {
+    const original = Buffer.from([1, 2, 3]);
+    const binary = await toBinary(original);
+    const parsed = await parse(binary);
+
+    await toBinary(Buffer.alloc(8 * 1024 * 1024, 4));
+
+    expect(parsed).toEqual(original);
+    expect(await parse(binary)).toEqual(original);
+  });
+
+  it('decodes large XML data with wrapped lines and whitespace inside a quartet', async () => {
+    const original = Buffer.alloc(8192, 0xa5);
+    const base64 = original.toString('base64');
+    const lines = base64.match(/.{1,68}/g)!.join('\n\t');
+    const splitQuartet = base64.slice(0, 8001) + ' \t\n' + base64.slice(8001);
+
+    for (const encoded of [lines, splitQuartet]) {
+      expect(await parse(Buffer.from(`<plist><data>${encoded}</data></plist>`))).toEqual(original);
+    }
+  });
+
+  it('encodes XML data across SIMD block, line, and padding boundaries', async () => {
+    const bytes = Buffer.from(Array.from({ length: 256 }, (_, index) => index));
+    for (const length of [15, 16, 17, 50, 51, 52, 56, 57, 58, 255, 256]) {
+      const data = bytes.subarray(0, length);
+      const xml = await toXml(data);
+      const base64 = xml.match(/<data>([\s\S]*?)<\/data>/)?.[1].replace(/\s/g, '');
+      expect(base64).toBe(data.toString('base64'));
+    }
+  });
+});
+
+describe('direct binary parsing', () => {
+  function binary(objects: number[], offsets: number[], offsetWidth: number): Buffer {
+    const header = Buffer.from('bplist00');
+    const table = Buffer.alloc(offsets.length * offsetWidth);
+    for (const [index, offset] of offsets.entries()) {
+      table.writeUIntBE(offset, index * offsetWidth, offsetWidth);
+    }
+    const trailer = Buffer.alloc(32);
+    trailer[6] = offsetWidth;
+    trailer[7] = 1;
+    trailer.writeUInt32BE(offsets.length, 12);
+    trailer.writeUInt32BE(header.length + objects.length, 28);
+    return Buffer.concat([header, Buffer.from(objects), table, trailer]);
+  }
+
+  it('creates independent objects, dates, and buffers for each mutable reference', async () => {
+    const encoded = binary([
+      0xa2, 1, 1,
+      0xd2, 2, 4, 3, 5,
+      0x55, ...Buffer.from('bytes'),
+      0x42, 7, 42,
+      0x54, ...Buffer.from('date'),
+      0x33, 0, 0, 0, 0, 0, 0, 0, 0,
+    ], [8, 11, 16, 22, 25, 30], 1);
+    const input = Buffer.concat([Buffer.alloc(3), encoded, Buffer.alloc(2)]).subarray(3, -2);
+    const expected = { bytes: Buffer.from([7, 42]), date: new Date('2001-01-01T00:00:00Z') };
+
+    expect(tryParseBinary(input)).toEqual([expected, expected]);
+    const [first, second] = await parse(input) as (typeof expected)[];
+    expect(first).not.toBe(second);
+    first.bytes[0] = 0;
+    first.date.setTime(0);
+    expect(second).toEqual(expected);
+    expect(input).toEqual(encoded);
+  });
+
+  it('falls back to libplist for other offset widths', async () => {
+    const encoded = binary([0x09], [8], 3);
+    expect(tryParseBinary(encoded)).toBeUndefined();
+    expect(await parse(encoded)).toBe(true);
+  });
+
+  it('rejects cyclic references', async () => {
+    const encoded = binary([0xa1, 0], [8], 1);
+    expect(tryParseBinary(encoded)).toBeUndefined();
+    await expect(parse(encoded)).rejects.toThrow('Failed to parse plist');
   });
 });

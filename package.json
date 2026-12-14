@@ -1,7 +1,7 @@
 {
   "version": "1.1.0",
   "name": "libplist",
-  "description": "WebAssembly build of libplist with Node.js API",
+  "description": "Node.js API for libplist with native acceleration and a WebAssembly fallback",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/dnicolson/node-libplist.git"
@@ -13,7 +13,10 @@
     "prebuild": "bash scripts/prebuild.sh",
     "build:wasm": "bash scripts/build-wasm.sh",
     "build:js": "tsc",
-    "build": "npm run build:wasm && npm run build:js",
+    "build": "npm run build:wasm && npm run build:js && npm run build:native",
+    "build:native": "node scripts/build-native.cjs --prepare",
+    "postinstall": "node scripts/build-native.cjs",
+    "test:native": "node --test test/native.test.mjs",
     "test": "jest",
     "test:watch": "jest --watch"
   },
@@ -34,6 +37,7 @@
   },
   "files": [
     "dist",
+    "scripts/build-native.cjs",
     "README.md"
   ]
 }
