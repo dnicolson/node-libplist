@@ -13,8 +13,8 @@ const { writeBinary } = binaryWriter;
 const { writeXml } = xmlWriter;
 
 await plist.init();
-const wasmXml = value => plist.encode(value, true, bytes => bytes.toString('utf8'));
-const wasmBinary = value => plist.encode(value, false, bytes => Buffer.from(bytes));
+const wasmXml = value => plist.encode(value, 'XML', bytes => bytes.toString('utf8'));
+const wasmBinary = value => plist.encode(value, 'binary', bytes => Buffer.from(bytes));
 
 test('parses canonical XML into owned data and ordinary dictionaries', async () => {
   const shape = {
@@ -38,11 +38,15 @@ test('decodes long XML data with wrapped lines and preserves the payload', async
     const xml = wasmXml(data);
     const crlf = xml.replace(/<data>[\s\S]*?<\/data>/, section => section.replaceAll('\n', '\r\n'));
     for (const source of [xml, crlf]) {
-      assert.ok((await parse(Buffer.from(source))).equals(data));
+      const input = Buffer.from(source);
+      assert.ok((await parse(input)).equals(data));
+      assert.ok((await parse(await plist.xmlToBinary(input))).equals(data));
     }
     const splitQuartet = xml.replace(/(<data>\n)([a-z0-9+\/])/i, '$1$2 ');
     assert.notEqual(splitQuartet, xml);
-    assert.ok((await parse(Buffer.from(splitQuartet))).equals(data));
+    const splitInput = Buffer.from(splitQuartet);
+    assert.ok((await parse(splitInput)).equals(data));
+    assert.ok((await parse(await plist.xmlToBinary(splitInput))).equals(data));
   }
 });
 
@@ -170,6 +174,23 @@ test('preserves base64 wrapping and padding through the native writer', {
   const copy = Buffer.from(sample);
   data.fill(0);
   assert.ok(Buffer.from(sample).equals(copy));
+});
+
+test('wraps Base64 in WebAssembly with the same output as the XML writer', () => {
+  const data = Buffer.from(Array.from({ length: 8200 }, (_, index) => index % 251));
+  for (let depth = 0; depth <= 8; depth++) {
+    const width = 76 - depth * 8;
+    const indent = '\t'.repeat(depth);
+    for (const length of [1, 2, 3, 11, 12, 13, 47, 48, 49, 50, 51, 52, 4095, 4096, 4097, data.length]) {
+      const input = data.subarray(0, length);
+      const base64 = input.toString('base64');
+      let expected = '';
+      for (let i = 0; i < base64.length; i += width) {
+        expected += `${indent}${base64.slice(i, i + width)}\n`;
+      }
+      assert.equal(plist.encodeWrappedBase64InWasm(input, depth), expected);
+    }
+  }
 });
 
 test('falls back without evaluating accessors twice', async () => {

@@ -5,6 +5,7 @@ import { types } from 'util';
 import { tryParseBinary } from './binary';
 import { addon, tryParseNative } from './native';
 import { writeBinary } from './write-binary';
+import { writeOpenStep } from './write-openstep';
 import { writeXml } from './write-xml';
 
 export type PlistPrimitive = string | number | bigint | boolean | null;
@@ -24,9 +25,11 @@ type Wasm = {
   plist_parse_node(bytes: number, length: number, format: number): number;
   plist_from_xml(bytes: number, length: number, node: number): number;
   plist_from_bin(bytes: number, length: number, node: number): number;
+  plist_from_openstep(bytes: number, length: number, node: number): number;
   plist_to_xml(node: number, output: number, length: number): number;
   plist_to_bin(node: number, output: number, length: number): number;
   plist_tree_layout(): number;
+  plist_base64_wrapped?(output: number, input: number, length: number, depth: number): number;
   plist_new_null(): number;
   plist_new_bool(value: number): number;
   plist_new_int(value: bigint): number;
@@ -61,6 +64,16 @@ const MAX_UINT = (1n << 64n) - 1n;
 const MAX_UID = (1n << 32n) - 1n;
 const MAX_WASM_LENGTH = 0xffffffff;
 const STRING_SCRATCH_SIZE = 512;
+const MAX_WRAPPED_DATA = 100 * 1024 * 1024;
+
+const parsers = {
+  XML: 'plist_from_xml',
+  binary: 'plist_from_bin',
+  OpenStep: 'plist_from_openstep',
+} as const;
+
+type Format = keyof typeof parsers;
+type ReadMode = 'XML' | 'default' | 'OpenStep output';
 
 function jsInteger(value: bigint): number | bigint {
   const number = Number(value);
@@ -151,7 +164,7 @@ class LibPlistWASI {
     return bytes.toString('utf8', start, start + view.getUint32(data + this.layout.length, true));
   }
 
-  private readNode(node: number, view: DataView, bytes: Buffer, xml: boolean): PlistValue {
+  private readNode(node: number, view: DataView, bytes: Buffer, mode: ReadMode): PlistValue {
     const { data: dataOffset, next, children, begin, count, value: valueOffset, length, type } = this.layout;
     const data = view.getUint32(node + dataOffset, true);
     const payload = data + valueOffset;
@@ -178,6 +191,7 @@ class LibPlistWASI {
       case NodeType.Date:
         return new Date(Math.round((view.getFloat64(payload, true) + PLIST_EPOCH_SECONDS) * 1000));
       case NodeType.UID:
+        if (mode === 'OpenStep output') throw new Error('Failed to convert to OpenStep');
         return { UID: jsInteger(view.getBigUint64(payload, true)) };
       case NodeType.Null:
         return null;
@@ -186,7 +200,7 @@ class LibPlistWASI {
         const values: PlistArray = new Array(view.getUint32(node + count, true));
         let index = 0;
         for (let child = list ? view.getUint32(list + begin, true) : 0; child; child = view.getUint32(child + next, true)) {
-          values[index++] = this.readNode(child, view, bytes, xml);
+          values[index++] = this.readNode(child, view, bytes, mode);
         }
         return values;
       }
@@ -198,10 +212,10 @@ class LibPlistWASI {
           const value = view.getUint32(key + next, true);
           if (!value) throw new Error('Invalid plist dictionary');
           const name = this.readString(view.getUint32(key + dataOffset, true), view, bytes);
-          result[name] = this.readNode(value, view, bytes, xml);
+          result[name] = this.readNode(value, view, bytes, mode);
           key = view.getUint32(value + next, true);
         }
-        if (xml && view.getUint32(node + count, true) === 2 && result.CF$UID !== undefined) {
+        if (mode === 'XML' && view.getUint32(node + count, true) === 2 && result.CF$UID !== undefined) {
           const uid = uidValue(result.CF$UID);
           if (uid !== undefined) return { UID: jsInteger(uid) };
         }
@@ -288,14 +302,21 @@ class LibPlistWASI {
     }
   }
 
-  private write<T>(node: number, xml: boolean, output: number, readOutput: (bytes: Buffer) => T): T {
+  private write<T>(node: number, format: Format, output: number, readOutput: (bytes: Buffer) => T): T {
+    if (format === 'OpenStep') {
+      const value = this.readNode(node, this.view(), this.bytes(), 'OpenStep output');
+      return readOutput(Buffer.from(writeOpenStep(value)));
+    }
+
     const wasm = this.wasm;
     this.view().setUint32(output, 0, true);
-    const error = xml ? wasm.plist_to_xml(node, output, output + 4) : wasm.plist_to_bin(node, output, output + 4);
+    const error = format === 'XML'
+      ? wasm.plist_to_xml(node, output, output + 4)
+      : wasm.plist_to_bin(node, output, output + 4);
     const view = this.view();
     const pointer = view.getUint32(output, true);
     try {
-      if (error || !pointer) throw new Error(xml ? 'Failed to convert to XML' : 'Failed to convert to binary');
+      if (error || !pointer) throw new Error(`Failed to convert to ${format}`);
       return readOutput(Buffer.from(wasm.memory.buffer, pointer, view.getUint32(output + 4, true)));
     } finally {
       if (pointer) wasm.free(pointer);
@@ -314,7 +335,8 @@ class LibPlistWASI {
       try {
         // The tree is read synchronously without calls that could grow Wasm memory.
         const view = this.view();
-        return this.readNode(node, view, this.bytes(), view.getUint32(scratch, true) === XML_FORMAT);
+        const mode = view.getUint32(scratch, true) === XML_FORMAT ? 'XML' : 'default';
+        return this.readNode(node, view, this.bytes(), mode);
       } finally {
         this.wasm.plist_free(node);
       }
@@ -325,53 +347,113 @@ class LibPlistWASI {
     return this.parse(await readFile(filePath));
   }
 
-  private encode<T>(value: PlistValue, xml: boolean, readOutput: (bytes: Buffer) => T): T {
+  async parseOpenStep(input: string | Buffer): Promise<PlistValue> {
+    await this.init();
+    return this.withParsedNode(input, 'OpenStep', 'Failed to parse OpenStep plist',
+      (node) => this.readNode(node, this.view(), this.bytes(), 'default'));
+  }
+
+  private encode<T>(value: PlistValue, format: Format, readOutput: (bytes: Buffer) => T): T {
     return this.withAllocation(STRING_SCRATCH_SIZE, (scratch) => {
       const node = this.newNode(value, new Set(), scratch);
       if (!node) throw new Error('Failed to allocate plist node');
       try {
-        return this.write(node, xml, scratch, readOutput);
+        return this.write(node, format, scratch, readOutput);
       } finally {
         this.wasm.plist_free(node);
       }
     });
   }
 
+  private readonly encodeWrappedBase64InWasm = (value: Buffer, depth: number): string | undefined => {
+    const encode = this.wasm.plist_base64_wrapped;
+    const length = value.length;
+    if (!encode || length === 0 || length > MAX_WRAPPED_DATA || depth < 0 || depth > 8) return undefined;
+    const width = (76 - depth * 8) / 4 * 3;
+    const size = Math.ceil(length / 3) * 4 + Math.ceil(length / width) * (depth + 1);
+    const input = this.wasm.malloc(length + size);
+    if (!input) return undefined;
+    try {
+      const output = input + length;
+      const bytes = this.bytes();
+      bytes.set(value, input);
+      const written = encode(output, input, length, depth);
+      return written === size ? bytes.toString('latin1', output, output + size) : undefined;
+    } finally {
+      this.wasm.free(input);
+    }
+  };
+
   async toXml(value: PlistValue): Promise<string> {
     await this.init();
-    return writeXml(value, addon?.encodeWrappedBase64) ?? this.encode(value, true, (bytes) => bytes.toString('utf8'));
+    const encodeData = addon?.encodeWrappedBase64 ?? this.encodeWrappedBase64InWasm;
+    return writeXml(value, encodeData) ?? this.encode(value, 'XML', (bytes) => bytes.toString('utf8'));
   }
 
   async toBinary(value: PlistValue): Promise<Buffer> {
     await this.init();
-    return writeBinary(value) ?? this.encode(value, false, (bytes) => Buffer.from(bytes));
+    return writeBinary(value) ?? this.encode(value, 'binary', (bytes) => Buffer.from(bytes));
   }
 
-  private async convert<T>(input: Buffer, xml: boolean, readOutput: (bytes: Buffer) => T): Promise<T> {
+  async toOpenStep(value: PlistValue): Promise<string> {
     await this.init();
+    return this.encode(value, 'OpenStep', (bytes) => bytes.toString('utf8'));
+  }
+
+  private withParsedNode<T>(
+    input: string | Buffer,
+    format: Format,
+    message: string,
+    use: (node: number, scratch: number) => T,
+  ): T {
+    const bytes = typeof input === 'string' ? Buffer.from(input) : input;
+    const parse = this.wasm[parsers[format]];
     return this.withAllocation(8, (output) => {
       this.view().setUint32(output, 0, true);
-      const error = this.withBytes(input, (pointer, length) => xml
-        ? this.wasm.plist_from_bin(pointer, length, output)
-        : this.wasm.plist_from_xml(pointer, length, output));
+      const error = this.withBytes(bytes, (pointer, length) => parse(pointer, length, output));
       const node = this.view().getUint32(output, true);
       try {
-        if (error || !node) {
-          throw new Error(xml ? 'Failed to convert binary to XML' : 'Failed to convert XML to binary');
-        }
-        return this.write(node, xml, output, readOutput);
+        if (error || !node) throw new Error(message);
+        return use(node, output);
       } finally {
         if (node) this.wasm.plist_free(node);
       }
     });
   }
 
+  private async convert<T>(
+    input: string | Buffer,
+    from: Format,
+    to: Format,
+    readOutput: (bytes: Buffer) => T,
+  ): Promise<T> {
+    await this.init();
+    return this.withParsedNode(input, from, `Failed to convert ${from} to ${to}`,
+      (node, scratch) => this.write(node, to, scratch, readOutput));
+  }
+
   binaryToXml(input: Buffer): Promise<string> {
-    return this.convert(input, true, (bytes) => bytes.toString('utf8'));
+    return this.convert(input, 'binary', 'XML', (bytes) => bytes.toString('utf8'));
   }
 
   xmlToBinary(input: string | Buffer): Promise<Buffer> {
-    return this.convert(typeof input === 'string' ? Buffer.from(input) : input, false, (bytes) => Buffer.from(bytes));
+    return this.convert(input, 'XML', 'binary', (bytes) => Buffer.from(bytes));
+  }
+
+  openStepToXml(input: string | Buffer): Promise<string> {
+    return this.convert(input, 'OpenStep', 'XML', (bytes) => bytes.toString('utf8'));
+  }
+
+  openStepToBinary(input: string | Buffer): Promise<Buffer> {
+    return this.convert(input, 'OpenStep', 'binary', (bytes) => Buffer.from(bytes));
+  }
+
+  xmlToOpenStep(input: string | Buffer): Promise<string> {
+    return this.convert(input, 'XML', 'OpenStep', (bytes) => bytes.toString('utf8'));
+  }
+
+  binaryToOpenStep(input: Buffer): Promise<string> {
+    return this.convert(input, 'binary', 'OpenStep', (bytes) => bytes.toString('utf8'));
   }
 }
 
@@ -382,7 +464,13 @@ export { plist };
 
 export const parse = (buffer: Buffer) => plist.parse(buffer);
 export const parseFile = (filePath: string) => plist.parseFile(filePath);
+export const parseOpenStep = (input: string | Buffer) => plist.parseOpenStep(input);
 export const toXml = (obj: PlistValue) => plist.toXml(obj);
 export const toBinary = (obj: PlistValue): Promise<Buffer> => plist.toBinary(obj);
+export const toOpenStep = (obj: PlistValue) => plist.toOpenStep(obj);
 export const binaryToXml = (binaryData: Buffer) => plist.binaryToXml(binaryData);
 export const xmlToBinary = (xmlData: string | Buffer): Promise<Buffer> => plist.xmlToBinary(xmlData);
+export const openStepToXml = (input: string | Buffer) => plist.openStepToXml(input);
+export const openStepToBinary = (input: string | Buffer) => plist.openStepToBinary(input);
+export const xmlToOpenStep = (input: string | Buffer) => plist.xmlToOpenStep(input);
+export const binaryToOpenStep = (input: Buffer) => plist.binaryToOpenStep(input);

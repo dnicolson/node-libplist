@@ -13,12 +13,18 @@ For library details, implementation notes, and plist format specifics, please se
 - **`PlistArray`**: `PlistValue[]`
 
 ### Functions
-- **`parse(buffer: Buffer): Promise<PlistValue>`**: Parse XML or binary plist from a buffer.
-- **`parseFile(filePath: string): Promise<PlistValue>`**: Parse plist from a file path.
+- **`parse(buffer: Buffer): Promise<PlistValue>`**: Parse XML, binary, or an OpenStep dictionary or array from a buffer.
+- **`parseFile(filePath: string): Promise<PlistValue>`**: Parse a plist file using the same format detection as `parse`.
+- **`parseOpenStep(input: string | Buffer): Promise<PlistValue>`**: Parse OpenStep text, including standalone strings and hex data.
 - **`toXml(obj: PlistValue): Promise<string>`**: Convert a JavaScript value to plist XML.
 - **`toBinary(obj: PlistValue): Promise<Buffer>`**: Convert a JavaScript value to binary plist.
+- **`toOpenStep(obj: PlistValue): Promise<string>`**: Convert a JavaScript value to OpenStep text.
 - **`binaryToXml(binaryData: Buffer): Promise<string>`**: Convert binary plist to XML.
 - **`xmlToBinary(xmlData: string | Buffer): Promise<Buffer>`**: Convert XML plist to binary.
+- **`openStepToXml(input: string | Buffer): Promise<string>`**: Convert OpenStep text to XML.
+- **`openStepToBinary(input: string | Buffer): Promise<Buffer>`**: Convert OpenStep text to binary.
+- **`xmlToOpenStep(input: string | Buffer): Promise<string>`**: Convert XML plist to OpenStep text.
+- **`binaryToOpenStep(input: Buffer): Promise<string>`**: Convert binary plist to OpenStep text.
 
 ### Usage: Direct XML ↔ Binary
 ```ts

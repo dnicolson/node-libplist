@@ -56,6 +56,7 @@ echo "Creating WASM module..."
     -Wl,--export=plist_free \
     -Wl,--export=plist_from_xml \
     -Wl,--export=plist_from_bin \
+    -Wl,--export=plist_from_openstep \
     -Wl,--export=plist_to_xml \
     -Wl,--export=plist_to_bin \
     -Wl,--export=plist_new_null \
@@ -69,6 +70,7 @@ echo "Creating WASM module..."
     -Wl,--export=plist_array_append_item \
     -Wl,--export=plist_dict_set_item \
     -Wl,--export=plist_get_parent \
+    -Wl,--export=plist_base64_wrapped \
     -Wl,--wrap=base64encode \
     -Wl,--wrap=base64decode \
     -Wl,--export=malloc \

@@ -2,7 +2,10 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { tryParseBinary } from './binary';
 import type { PlistObject } from './index';
-import { parse, parseFile, toXml, toBinary, xmlToBinary, binaryToXml } from './index';
+import plist, {
+  binaryToOpenStep, binaryToXml, openStepToBinary, openStepToXml, parse, parseFile, parseOpenStep,
+  toBinary, toOpenStep, toXml, xmlToBinary, xmlToOpenStep,
+} from './index';
 
 describe('libplist-wasm', () => {
   describe('parse', () => {
@@ -425,6 +428,42 @@ describe('typed plist values', () => {
       const base64 = xml.match(/<data>([\s\S]*?)<\/data>/)?.[1].replace(/\s/g, '');
       expect(base64).toBe(data.toString('base64'));
     }
+  });
+});
+
+describe('OpenStep plists', () => {
+  const source = '/* config */ { title = "Sample app"; items = (one, 42); data = <de ad be ef>; }';
+  const value = { title: 'Sample app', items: ['one', '42'], data: Buffer.from('deadbeef', 'hex') };
+
+  it('auto-detects OpenStep collections and parses scalar roots explicitly', async () => {
+    expect(await parse(Buffer.from(source))).toEqual(value);
+    expect(await parse(Buffer.from('(one, two)'))).toEqual(['one', 'two']);
+    expect(await parseOpenStep('"Sample app"')).toBe('Sample app');
+    expect(await plist.parseOpenStep(Buffer.from('<de ad>'))).toEqual(Buffer.from('dead', 'hex'));
+  });
+
+  it('writes OpenStep and converts it directly to and from XML and binary', async () => {
+    expect(await parseOpenStep(await toOpenStep(value))).toEqual(value);
+    const xml = await openStepToXml(source);
+    const binary = await openStepToBinary(Buffer.from(source));
+    expect(await parse(Buffer.from(xml))).toEqual(value);
+    expect(await parse(binary)).toEqual(value);
+    expect(await parseOpenStep(await xmlToOpenStep(xml))).toEqual(value);
+    expect(await parseOpenStep(await binaryToOpenStep(binary))).toEqual(value);
+  });
+
+  it('round-trips empty strings and escaped characters in keys and values', async () => {
+    const escaped = { '': '', 'café "quotes"': ['C:\\new\\', '\u0001\t\n', '🦑'] };
+    expect(await parseOpenStep(await toOpenStep(''))).toBe('');
+    expect(await parseOpenStep(await toOpenStep(escaped))).toEqual(escaped);
+    expect(await parseOpenStep(await toOpenStep([42, 3.14]))).toEqual(['42', '3.14']);
+  });
+
+  it('rejects malformed collections and unsupported OpenStep types', async () => {
+    await expect(parseOpenStep('{ items = (one, two; }')).rejects.toThrow('Failed to parse OpenStep plist');
+    await expect(toOpenStep({ enabled: true })).rejects.toThrow('Failed to convert to OpenStep');
+    await expect(toOpenStep({ UID: 7 })).rejects.toThrow('Failed to convert to OpenStep');
+    await expect(binaryToOpenStep(await toBinary(null))).rejects.toThrow('Failed to convert to OpenStep');
   });
 });
 
