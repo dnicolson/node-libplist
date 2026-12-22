@@ -1,12 +1,12 @@
 {
-  "version": "1.2.0",
+  "version": "1.2.1",
   "name": "libplist",
   "description": "Node.js API for libplist with native acceleration and a WebAssembly fallback",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/dnicolson/node-libplist.git"
   },
-  "libplistVersion": "2.8.1",
+  "libplistVersion": "2.9.0",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "scripts": {
